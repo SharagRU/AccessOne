@@ -1,0 +1,19 @@
+﻿# Dependencies & Virtual Environments
+node_modules/
+**/node_modules/
+.venv/
+venv/
+__pycache__/
+
+# Next.js & Build Outputs
+.next/
+out/
+dist/
+build/
+
+# Secrets & Environment Files
+.env
+.env.*
+*.enc
+*.pem
+*.key
