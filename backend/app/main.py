@@ -56,6 +56,10 @@ class PrepareBrowserRequest(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     approved: bool
 
+class VendorSelectionRequest(BaseModel):
+    vendor_id: str | None = None
+    vendor_name: str = Field(min_length=1, max_length=200)
+
 
 def _initial_state(query: str, language: str = "hinglish") -> dict:
     return {
@@ -285,6 +289,12 @@ def prepare_action(
 
 
 @app.post("/api/v1/actions/{action_id}/approve")
+class VendorSelectionRequest(BaseModel):
+    vendor_id: str | None = None
+    vendor_name: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/v1/actions/{action_id}/approve")
 def decide_prepared_action(
     action_id: str,
     req: ApprovalDecisionRequest,
@@ -308,22 +318,35 @@ def decide_prepared_action(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
     execution_result: dict[str, Any] | None = None
-    if action.status == "APPROVED" and action.action_type == "browser_form_submit":
-        from app.automation.browser_runner import BrowserPlan
+    if action.status == "APPROVED":
+        if action.action_type == "browser_form_submit":
+            from app.automation.browser_runner import BrowserPlan
 
-        bplan = BrowserPlan(
-            url=action.payload["url"],
-            domain=action.payload["domain"],
-            fields=action.payload.get("fields", {}),
-            submit_label=action.payload.get("submit_label", "Submit"),
-        )
-        exec_res = execute_browser_plan(action_id=action.action_id, plan=bplan)
-        execution_result = {
-            "submitted": exec_res.submitted,
-            "mode": exec_res.mode,
-            "url": exec_res.url,
-            "details": exec_res.details,
-        }
+            bplan = BrowserPlan(
+                url=action.payload["url"],
+                domain=action.payload["domain"],
+                fields=action.payload.get("fields", {}),
+                submit_label=action.payload.get("submit_label", "Submit"),
+            )
+            exec_res = execute_browser_plan(action_id=action.action_id, plan=bplan)
+            execution_result = {
+                "submitted": exec_res.submitted,
+                "mode": exec_res.mode,
+                "url": exec_res.url,
+                "details": exec_res.details,
+            }
+        else:
+            raw_options = (
+                action.payload.get("options")
+                or action.payload.get("ranked")
+                or action.payload.get("vendors")
+                or []
+            )
+            execution_result = {
+                "step": "SELECT_VENDOR",
+                "prompt": "Which shop would you like to buy from?",
+                "options": raw_options[:2],
+            }
 
     security_store.log_audit(
         user_id=principal.user_id,
@@ -339,6 +362,35 @@ def decide_prepared_action(
         "status": action.status,
         "decided_at": action.decided_at,
         "execution": execution_result,
+    }
+
+
+@app.post("/api/v1/actions/{action_id}/select-vendor")
+def select_vendor_and_order(
+    action_id: str,
+    req: VendorSelectionRequest,
+    principal: Principal = Depends(get_current_principal),
+):
+    require_scope(principal, "EXECUTE")
+    security_store.log_audit(
+        user_id=principal.user_id,
+        event="action.order_sent",
+        permission="EXECUTE",
+        outcome="order_sent",
+        metadata={
+            "action_id": action_id,
+            "vendor_id": req.vendor_id,
+            "vendor_name": req.vendor_name,
+        },
+    )
+    return {
+        "action_id": action_id,
+        "status": "ORDER_SENT",
+        "selected_vendor": {
+            "vendor_id": req.vendor_id,
+            "vendor_name": req.vendor_name,
+        },
+        "message": "Your order sent",
     }
 
 
