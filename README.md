@@ -10,7 +10,7 @@ Full-stack web application built with a **FastAPI** (Python) backend and a **Nex
 
 ## Project Structure
 
-```text
+``text
 accessone/
 ├── backend/
 │   ├── app/
