@@ -6,8 +6,11 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from app.automation.browser_runner import build_browser_plan, execute_browser_plan
 from app.eval.evaluator import run_evaluation_suite
@@ -16,7 +19,8 @@ from app.security.auth import Principal, get_current_principal, require_scope
 from app.security.injection import sanitize_query
 from app.security.store import security_store
 from app.tools.mcp_registry import mcp_registry
-from app.voice.recording_store import recording_store
+from app.research.groq_research import research_with_groq
+from app.demo_checkout import create_demo_checkout, approve_demo_checkout
 
 app = FastAPI(title="AccessOne M7")
 
@@ -56,6 +60,16 @@ class PrepareBrowserRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     approved: bool
+
+
+class DemoCheckoutRequest(BaseModel):
+    vendor_id: str = Field(min_length=1, max_length=40)
+    action_id: str = Field(min_length=1, max_length=80)
+
+
+class DemoApprovalRequest(BaseModel):
+    reference: str = Field(min_length=1, max_length=80)
+    amount_inr: float = Field(gt=0, le=1000000)
 
 class VendorSelectionRequest(BaseModel):
     vendor_id: str | None = None
@@ -167,6 +181,59 @@ def run_task(
     return response
 
 
+
+@app.post("/api/v1/research")
+def groq_research(
+    req: TaskRequest,
+    principal: Principal = Depends(get_current_principal),
+):
+    require_scope(principal, "READ")
+    cleaned_query, flagged, patterns = sanitize_query(req.query)
+    try:
+        result = research_with_groq(cleaned_query)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    security_store.log_audit(
+        user_id=principal.user_id,
+        event="groq.web_research",
+        permission="READ",
+        outcome="completed",
+        metadata={"grounded": result.get("grounded", False), "vendor_count": len(result.get("vendors", [])), "injection_flagged": flagged},
+    )
+    return {**result, "injection_flagged": flagged}
+
+
+@app.post("/api/v1/demo/checkout")
+def create_demo_checkout_route(req: DemoCheckoutRequest, principal: Principal = Depends(get_current_principal)):
+    require_scope(principal, "PREPARE")
+    action = security_store.get_action(req.action_id)
+    if action is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approved demo action not found")
+    if action.user_id != principal.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot generate a demo QR for another user's action")
+    if action.status != "APPROVED":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approve the demo action before generating its QR")
+    if action.action_type != "demo_checkout" or action.payload.get("vendor_id") != req.vendor_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Demo vendor does not match the approved action")
+    try:
+        result = create_demo_checkout(req.vendor_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    security_store.log_audit(user_id=principal.user_id, event="demo.qr.generated_after_approval", permission="PREPARE", outcome="demo_only_non_payment_qr", metadata={"action_id": req.action_id, "reference": result["reference"], "real_payment": False})
+    return result
+
+
+@app.post("/api/v1/demo/approve")
+def approve_demo_checkout_route(
+    req: DemoApprovalRequest,
+    principal: Principal = Depends(get_current_principal),
+):
+    require_scope(principal, "EXECUTE")
+    result = approve_demo_checkout(req.reference)
+    result["amount_inr"] = req.amount_inr
+    security_store.log_audit(user_id=principal.user_id, event="demo.checkout.approved", permission="EXECUTE", outcome="simulated_only", metadata={"reference": req.reference, "amount_inr": req.amount_inr})
+    return result
+
 @app.get("/api/v1/tasks/{task_id}")
 def get_task(
     task_id: str,
@@ -194,8 +261,6 @@ def stream_task(
         metadata={"injection_flagged": flagged, "matched_patterns": patterns if flagged else []},
     )
 
-    task_id = f"tsk_{uuid4().hex[:12]}"
-
     def event_generator():
         final_state = _initial_state(cleaned_query, language=req.language)
         for chunk in graph.stream(final_state, stream_mode="updates"):
@@ -203,21 +268,8 @@ def stream_task(
                 final_state.update(updates)
                 payload = {"event": "step", "step": node_name, "state": updates}
                 yield f"data: {json.dumps(payload)}\n\n"
-
-        security_store.save_task(
-            {
-                "task_id": task_id,
-                "user_id": principal.user_id,
-                "query": cleaned_query,
-                "language": req.language,
-                "verified": final_state["verified"],
-                "summary": final_state["summary"],
-                "ranked": final_state["ranked"],
-            }
-        )
         done_payload = {
             "event": "completed",
-            "task_id": task_id,
             "user_id": principal.user_id,
             "selected_tool": final_state["selected_tool"],
             "verified": final_state["verified"],
@@ -231,91 +283,6 @@ def stream_task(
         yield f"data: {json.dumps(done_payload)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-
-@app.post("/api/v1/recordings", status_code=status.HTTP_201_CREATED)
-async def upload_command_recording(
-    request: Request,
-    task_id: str,
-    principal: Principal = Depends(get_current_principal),
-):
-    require_scope(principal, "READ")
-    task = security_store.get_task(task_id=task_id, user_id=principal.user_id)
-    if task is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-
-    content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > recording_store.MAX_BYTES:
-                raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Recording exceeds the 20 MB limit")
-        except ValueError:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Content-Length header")
-
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > recording_store.MAX_BYTES:
-            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Recording exceeds the 20 MB limit")
-    content = bytes(body)
-    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    try:
-        record = recording_store.save(
-            user_id=principal.user_id,
-            task_id=task_id,
-            media_type=media_type,
-            content=content,
-        )
-    except ValueError as exc:
-        status_code = status.HTTP_413_REQUEST_ENTITY_TOO_LARGE if "20 MB" in str(exc) else status.HTTP_400_BAD_REQUEST
-        raise HTTPException(status_code=status_code, detail=str(exc))
-
-    security_store.log_audit(
-        user_id=principal.user_id,
-        event="voice.recording.upload",
-        permission="READ",
-        outcome="stored",
-        metadata={"recording_id": record["recording_id"], "task_id": task_id, "size_bytes": record["size_bytes"]},
-    )
-    return record
-
-
-@app.get("/api/v1/recordings")
-def list_command_recordings(principal: Principal = Depends(get_current_principal)):
-    require_scope(principal, "READ")
-    return {"recordings": recording_store.list_for_user(principal.user_id)}
-
-
-@app.get("/api/v1/recordings/{recording_id}/audio")
-def get_command_recording_audio(
-    recording_id: str,
-    principal: Principal = Depends(get_current_principal),
-):
-    require_scope(principal, "READ")
-    record = recording_store.get_for_user(recording_id, principal.user_id)
-    if record is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recording not found")
-    audio_path = recording_store.audio_path(record)
-    if not audio_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recording audio not found")
-    return FileResponse(audio_path, media_type=record["media_type"], filename=record["file_name"])
-
-
-@app.delete("/api/v1/recordings/{recording_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_command_recording(
-    recording_id: str,
-    principal: Principal = Depends(get_current_principal),
-):
-    require_scope(principal, "READ")
-    if not recording_store.delete_for_user(recording_id, principal.user_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recording not found")
-    security_store.log_audit(
-        user_id=principal.user_id,
-        event="voice.recording.delete",
-        permission="READ",
-        outcome="deleted",
-        metadata={"recording_id": recording_id},
-    )
 
 
 @app.post("/api/v1/browser/prepare", status_code=status.HTTP_201_CREATED)
@@ -389,7 +356,6 @@ def prepare_action(
     }
 
 
-@app.post("/api/v1/actions/{action_id}/approve")
 class VendorSelectionRequest(BaseModel):
     vendor_id: str | None = None
     vendor_name: str = Field(min_length=1, max_length=200)
@@ -467,31 +433,49 @@ def decide_prepared_action(
 
 
 @app.post("/api/v1/actions/{action_id}/select-vendor")
-def select_vendor_and_order(
+def select_vendor_only(
     action_id: str,
     req: VendorSelectionRequest,
     principal: Principal = Depends(get_current_principal),
 ):
     require_scope(principal, "EXECUTE")
+    # Require a real, user-owned, approved action before recording a choice.
+    action = security_store.get_action(action_id)
+    if action is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prepared action not found")
+    if action.user_id != principal.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot select a vendor for another user's action")
+    if action.status != "APPROVED":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approve the prepared action before selecting a vendor")
+    if action.action_type != "vendor_selection":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This action is not a vendor-selection action")
+    if action.payload.get("vendor_name") != req.vendor_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected vendor does not match the approved action")
+
+    # This records the approved vendor choice only. It does not create a
+    # purchase order, contact a supplier, or initiate a payment.
     security_store.log_audit(
         user_id=principal.user_id,
-        event="action.order_sent",
+        event="vendor.selected",
         permission="EXECUTE",
-        outcome="order_sent",
+        outcome="selection_recorded_only",
         metadata={
             "action_id": action_id,
             "vendor_id": req.vendor_id,
             "vendor_name": req.vendor_name,
+            "external_order_created": False,
         },
     )
     return {
         "action_id": action_id,
-        "status": "ORDER_SENT",
+        "status": "VENDOR_SELECTED",
         "selected_vendor": {
             "vendor_id": req.vendor_id,
             "vendor_name": req.vendor_name,
         },
-        "message": "Your order sent",
+        "order_placed": False,
+        "payment_initiated": False,
+        "message": "Vendor selected. No order has been placed.",
     }
 
 

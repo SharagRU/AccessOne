@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "AccessOne — Voice-First Operator",
-  description: "Multilingual voice operator for everyday tasks in India",
+  title: "AccessOne — Voice-first Procurement Intelligence",
+  description: "Voice-first procurement research assistant powered by Groq live web research",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

@@ -14,9 +14,9 @@ build/
 # Secrets & Environment Files
 .env
 .env.*
+!.env.example
+!**/.env.example
+!**/.env.local.example
 *.enc
 *.pem
 *.key
-
-# User command audio recordings (private runtime data)
-backend/data/voice_recordings/
