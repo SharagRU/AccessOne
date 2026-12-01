@@ -74,3 +74,15 @@ Do not commit .env or secret key files to version control. Configure any require
    git commit -m "Add README with local setup instructions"
    git push
 Refresh [https://github.com/SharagRU/AccessOne](https://github.com/SharagRU/AccessOne) to see it rendered directly on your repo's home page.
+
+## Separate Command Recording
+
+AccessOne can optionally capture the original microphone audio separately from Wispr Flow's transcription. The browser asks for explicit consent and microphone permission before recording. After the streamed task completes, the recording is uploaded to the backend and linked to that task ID.
+
+- Recordings are stored on the backend under `backend/data/voice_recordings/`.
+- Maximum upload size: 20 MB per recording.
+- Recording history, playback, and deletion are available in the Separate Command Recording panel.
+- Recordings are private to the authenticated user and are excluded from Git by `.gitignore`.
+- The feature is optional; the normal typed/Wispr Flow task workflow still works without recording.
+
+The API endpoints are `POST /api/v1/recordings`, `GET /api/v1/recordings`, `GET /api/v1/recordings/{recording_id}/audio`, and `DELETE /api/v1/recordings/{recording_id}`. All require the same AccessOne bearer authentication as the task endpoints.

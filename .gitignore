@@ -1,4 +1,4 @@
-﻿# Dependencies & Virtual Environments
+# Dependencies & Virtual Environments
 node_modules/
 **/node_modules/
 .venv/
@@ -17,3 +17,6 @@ build/
 *.enc
 *.pem
 *.key
+
+# User command audio recordings (private runtime data)
+backend/data/voice_recordings/

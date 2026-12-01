@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 type VoiceState =
   | "idle"
@@ -17,6 +17,13 @@ interface Supplier {
   moq?: number;
   in_stock?: boolean;
   delivery_days?: number;
+}
+
+interface SavedRecording {
+  recording_id: string;
+  task_id: string;
+  created_at: string;
+  size_bytes: number;
 }
 
 const LANGUAGES = [
@@ -49,9 +56,155 @@ export default function VoiceOperator() {
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [approvalStatus, setApprovalStatus] = useState<string>("");
   const [submittingVendor, setSubmittingVendor] = useState<boolean>(false);
+  const [recordingConsent, setRecordingConsent] = useState<boolean>(false);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recordingStatus, setRecordingStatus] = useState<string>("No command recording");
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const [recordingPlaybackUrl, setRecordingPlaybackUrl] = useState<string | null>(null);
+  const [savedRecordings, setSavedRecordings] = useState<SavedRecording[]>([]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+  const recordingBlobRef = useRef<Blob | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
 
   const vendorChoices = suppliers.slice(0, 2);
+
+  async function loadSavedRecordings() {
+    try {
+      const response = await fetch(`${API_BASE}/api/v1/recordings`, {
+        headers: { Authorization: `Bearer ${DEV_TOKEN}` },
+      });
+      if (response.ok) {
+        const data = await response.json();
+        setSavedRecordings(Array.isArray(data.recordings) ? data.recordings : []);
+      }
+    } catch {
+      // Recording history is optional; the main task workflow remains available.
+    }
+  }
+
+  useEffect(() => {
+    void loadSavedRecordings();
+  }, []);
+
+  async function playSavedRecording(recordingId: string) {
+    try {
+      const response = await fetch(`${API_BASE}/api/v1/recordings/${recordingId}/audio`, {
+        headers: { Authorization: `Bearer ${DEV_TOKEN}` },
+      });
+      if (!response.ok) throw new Error("Could not load saved recording");
+      const audioBlob = await response.blob();
+      setRecordingPlaybackUrl((previous) => {
+        if (previous) URL.revokeObjectURL(previous);
+        return URL.createObjectURL(audioBlob);
+      });
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : "Could not play saved recording");
+    }
+  }
+
+  async function deleteSavedRecording(recordingId: string) {
+    try {
+      const response = await fetch(`${API_BASE}/api/v1/recordings/${recordingId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${DEV_TOKEN}` },
+      });
+      if (!response.ok) throw new Error("Could not delete recording");
+      setSavedRecordings((previous) => previous.filter((item) => item.recording_id !== recordingId));
+      setRecordingStatus("Saved recording deleted");
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : "Could not delete recording");
+    }
+  }
+
+  async function uploadCommandRecording(blob: Blob, linkedTaskId: string) {
+    setRecordingStatus("Uploading command recording...");
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/v1/recordings?task_id=${encodeURIComponent(linkedTaskId)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${DEV_TOKEN}`,
+            "Content-Type": blob.type || "audio/webm",
+          },
+          body: blob,
+        },
+      );
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.detail || `Recording upload failed (${response.status})`);
+      }
+      const saved = await response.json();
+      recordingBlobRef.current = null;
+      setRecordingStatus(`Saved securely · ${saved.recording_id}`);
+      await loadSavedRecordings();
+    } catch (error) {
+      setRecordingStatus("Recording upload failed");
+      setErrorMsg(error instanceof Error ? error.message : "Could not save command recording");
+    }
+  }
+
+  async function startCommandRecording() {
+    activeTaskIdRef.current = null;
+    setTaskId(null);
+    if (!recordingConsent) {
+      setErrorMsg("Confirm recording consent before starting the microphone.");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setErrorMsg("This browser does not support microphone recording.");
+      return;
+    }
+    try {
+      setErrorMsg("");
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordingChunksRef.current = [];
+      recordingBlobRef.current = null;
+      const preferredType = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"].find(
+        (type) => MediaRecorder.isTypeSupported(type),
+      );
+      const recorder = preferredType ? new MediaRecorder(stream, { mimeType: preferredType }) : new MediaRecorder(stream);
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setErrorMsg("The browser could not record audio. Please try again.");
+        setRecordingStatus("Recording error");
+      };
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || "audio/webm";
+        const blob = new Blob(recordingChunksRef.current, { type: mimeType.split(";")[0] });
+        recordingBlobRef.current = blob;
+        setRecordingPlaybackUrl((previous) => {
+          if (previous) URL.revokeObjectURL(previous);
+          return URL.createObjectURL(blob);
+        });
+        setRecordingStatus("Command captured · waiting for task result");
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        const linkedTaskId = activeTaskIdRef.current;
+        if (linkedTaskId && blob.size > 0) void uploadCommandRecording(blob, linkedTaskId);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setIsRecording(true);
+      setRecordingStatus("Recording command audio...");
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : "Microphone permission was not granted");
+      setRecordingStatus("Microphone unavailable");
+    }
+  }
+
+  function stopCommandRecording() {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+  }
 
   function focusForWisprFlow() {
     setErrorMsg("");
@@ -75,6 +228,8 @@ export default function VoiceOperator() {
     setSuppliers([]);
     setSummary("");
     setSpokenSummary("");
+    setTaskId(null);
+    activeTaskIdRef.current = null;
     setVoiceState("processing");
 
     try {
@@ -111,6 +266,13 @@ export default function VoiceOperator() {
             setSuppliers(Array.isArray(data.ranked) ? data.ranked : []);
             setSummary(data.summary || "");
             setSpokenSummary(data.spoken_summary || "");
+            if (data.task_id) {
+              setTaskId(data.task_id);
+              activeTaskIdRef.current = data.task_id;
+              if (recordingBlobRef.current && recordingBlobRef.current.size > 0) {
+                void uploadCommandRecording(recordingBlobRef.current, data.task_id);
+              }
+            }
             setVoiceState("approval");
           }
         }
@@ -220,6 +382,19 @@ export default function VoiceOperator() {
   }
 
   function handleReset() {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current = null;
+    recordingBlobRef.current = null;
+    activeTaskIdRef.current = null;
+    if (recordingPlaybackUrl) URL.revokeObjectURL(recordingPlaybackUrl);
+    setRecordingPlaybackUrl(null);
+    setIsRecording(false);
+    setRecordingStatus("No command recording");
+    setTaskId(null);
     setVoiceState("idle");
     setQuery(DEFAULT_PROMPT);
     setSteps([]);
@@ -287,6 +462,77 @@ export default function VoiceOperator() {
               </option>
             ))}
           </select>
+        </section>
+
+        <section className="space-y-3 border-2 border-[#111111] bg-[#FFFFFF] p-4 shadow-[5px_5px_0px_#111111]">
+          <div>
+            <h2 className="font-mono text-xs font-black uppercase tracking-wider text-[#111111]">
+              Separate Command Recording
+            </h2>
+            <p className="mt-1 text-xs font-medium text-[#444444]">
+              Start recording, dictate with Wispr Flow, then stop. The original microphone audio is stored on your AccessOne backend and linked to the task after it finishes.
+            </p>
+          </div>
+          <label className="flex items-start gap-2 text-xs font-bold text-[#111111]">
+            <input
+              type="checkbox"
+              checked={recordingConsent}
+              onChange={(event) => setRecordingConsent(event.target.checked)}
+              disabled={isRecording}
+              className="mt-0.5 h-4 w-4 accent-[#111111]"
+            />
+            I consent to recording and storing this command audio.
+          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            {!isRecording ? (
+              <button
+                type="button"
+                onClick={startCommandRecording}
+                disabled={!recordingConsent || voiceState === "processing"}
+                className="border-2 border-[#111111] bg-[#FF70A6] px-3.5 py-2 font-mono text-xs font-extrabold uppercase text-[#111111] shadow-[3px_3px_0px_#111111] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Start Recording
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={stopCommandRecording}
+                className="border-2 border-[#111111] bg-[#FF4D4D] px-3.5 py-2 font-mono text-xs font-extrabold uppercase text-[#111111] shadow-[3px_3px_0px_#111111]"
+              >
+                Stop Recording
+              </button>
+            )}
+            <span aria-live="polite" className="font-mono text-[11px] font-bold text-[#333333]">
+              {recordingStatus}
+            </span>
+          </div>
+          {recordingPlaybackUrl && (
+            <audio controls preload="metadata" src={recordingPlaybackUrl} className="w-full" />
+          )}
+          {savedRecordings.length > 0 && (
+            <div className="space-y-2 border-t-2 border-[#111111] pt-3">
+              <h3 className="font-mono text-[11px] font-black uppercase tracking-wider text-[#111111]">
+                Stored Command Recordings
+              </h3>
+              {savedRecordings.map((recording) => (
+                <div key={recording.recording_id} className="flex flex-wrap items-center justify-between gap-2 border-2 border-[#111111] bg-[#F4EFE6] px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="font-mono text-[10px] font-bold text-[#111111]">{recording.recording_id}</p>
+                    <p className="font-mono text-[10px] text-[#555555]">
+                      {new Date(recording.created_at).toLocaleString()} · {(recording.size_bytes / 1024).toFixed(1)} KB
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={() => void playSavedRecording(recording.recording_id)} className="border-2 border-[#111111] bg-[#00F0A8] px-2 py-1 font-mono text-[10px] font-black uppercase text-[#111111]">Play</button>
+                    <button type="button" onClick={() => void deleteSavedRecording(recording.recording_id)} className="border-2 border-[#111111] bg-white px-2 py-1 font-mono text-[10px] font-black uppercase text-[#111111]">Delete</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {taskId && (
+            <p className="font-mono text-[10px] font-bold text-[#555555]">Linked task: {taskId}</p>
+          )}
         </section>
 
         <form
