@@ -74,7 +74,7 @@ Run npm commands from the `frontend` directory because that is where its `packag
 1. Open http://localhost:3000.
 2. Use the microphone, type a request or dictate into the focused field with Wispr Flow.
 3. Try: `Find wholesale notebook suppliers in Bengaluru for 500 units and compare their MOQ, price and delivery details.` The normal research path uses Groq live web research.
-4. Select a vendor card. Review the action summary and press **APPROVE ACTION**. AccessOne records the selection only; no order is placed.
+4. Select a vendor card. Review the action summary and press **APPROVE ACTION**. AccessOne records the selection only; no order is placed as it is a real data and to generate demo might not be proper hence left like that.
 5. Try the exact demo prompt: `Choose top 2 vendors available for buying 100 notebook`.
 6. Select one of the two fixed demo vendors, review the proposed action and press **APPROVE ACTION**. Only after approval does the demo bill and non-payment QR appear.
 7. Click **Simulate mobile scan**, then **Generate demo receipt** to display fake transaction details.
